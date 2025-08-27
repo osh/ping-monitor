@@ -3,9 +3,10 @@ import sys
 import subprocess
 import platform
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import deque
 import argparse
+import time
 
 from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QHBoxLayout
 from PyQt5.QtCore import QTimer, pyqtSignal, QThread, Qt
@@ -89,12 +90,14 @@ class StatusIndicator(QWidget):
 
 
 class PingMonitor(QWidget):
-    def __init__(self, interval=5, target="8.8.8.8"):
+    def __init__(self, interval=5, target="8.8.8.8", max_time_minutes=30):
         super().__init__()
         self.interval = interval * 1000  # Convert to milliseconds
         self.target = target
-        self.ping_history = deque(maxlen=50)  # Keep last 50 pings
-        self.time_history = deque(maxlen=50)
+        self.max_time_minutes = max_time_minutes
+        self.ping_history = deque()  # Keep pings within time window
+        self.time_history = deque()  # Store actual timestamps
+        self.status_history = deque()  # Track success/failure separately
         
         self.init_ui()
         self.setup_ping_worker()
@@ -146,16 +149,20 @@ class PingMonitor(QWidget):
         self.graph_widget.setBackground('#0a0e27')
         self.graph_widget.showGrid(x=True, y=True, alpha=0.2)
         self.graph_widget.setLabel('left', 'Ping (ms)', color='#00ffcc', size='10pt')
-        self.graph_widget.setYRange(0, 1000)
-        self.graph_widget.hideAxis('bottom')
+        self.graph_widget.setLabel('bottom', 'Time', color='#00ffcc', size='10pt')
+        self.graph_widget.setYRange(0, 500)
         self.graph_widget.setFixedHeight(140)
         
         # Style the axes
         self.graph_widget.getAxis('left').setPen('#00ffcc')
         self.graph_widget.getAxis('left').setTextPen('#00ffcc')
+        self.graph_widget.getAxis('bottom').setPen('#00ffcc')
+        self.graph_widget.getAxis('bottom').setTextPen('#00ffcc')
         
-        # Create plot line with neon cyan color
+        # Create plot line with neon cyan color for successful pings
         self.plot_line = self.graph_widget.plot([], [], pen=pg.mkPen(color=(0, 255, 204), width=2))
+        # Create scatter plot for failed pings
+        self.failure_scatter = self.graph_widget.plot([], [], pen=None, symbol='x', symbolBrush=(255, 0, 102), symbolSize=8)
         
         # Add a threshold line at 500ms
         self.threshold_line = self.graph_widget.addLine(y=500, pen=pg.mkPen('#ff0066', width=1, style=Qt.DashLine))
@@ -171,6 +178,11 @@ class PingMonitor(QWidget):
     
     
     def handle_ping_result(self, ping_time):
+        current_time = time.time()
+        
+        # Clean old data outside time window
+        self._clean_old_data(current_time)
+        
         if ping_time >= 0:
             # Update display
             self.ping_label.setText(f"{ping_time:.1f} ms")
@@ -180,24 +192,71 @@ class PingMonitor(QWidget):
             
             # Update history
             self.ping_history.append(ping_time)
-            self.time_history.append(len(self.ping_history))
-            
-            # Update graph
-            self.plot_line.setData(list(self.time_history), list(self.ping_history))
-            
-            # Auto-scale Y axis if needed
-            if self.ping_history:
-                max_ping = max(self.ping_history)
-                if max_ping > 900:
-                    self.graph_widget.setYRange(0, max_ping + 100)
+            self.time_history.append(current_time)
+            self.status_history.append(True)  # Success
         else:
             self.ping_label.setText("Failed")
             self.status_indicator.set_status(False)
             
-            # Add a high value to show failure on graph
-            self.ping_history.append(1000)
-            self.time_history.append(len(self.ping_history))
-            self.plot_line.setData(list(self.time_history), list(self.ping_history))
+            # Record failure but don't add to ping_history (to avoid plot issues)
+            self.time_history.append(current_time)
+            self.status_history.append(False)  # Failure
+        
+        # Update graph
+        self._update_graph()
+    
+    def _clean_old_data(self, current_time):
+        """Remove data older than max_time_minutes"""
+        cutoff_time = current_time - (self.max_time_minutes * 60)
+        
+        while self.time_history and self.time_history[0] < cutoff_time:
+            self.time_history.popleft()
+            self.status_history.popleft()
+            if self.ping_history and len(self.ping_history) > 0:
+                # Only remove from ping_history if it corresponds to a successful ping
+                if len(self.status_history) < len(self.ping_history) or (self.status_history and self.status_history[0]):
+                    self.ping_history.popleft()
+    
+    def _update_graph(self):
+        """Update the graph with current data"""
+        if not self.time_history:
+            return
+            
+        # Convert timestamps to relative seconds for display
+        current_time = time.time()
+        relative_times = [(t - current_time) / 60 for t in self.time_history]  # Convert to minutes ago
+        
+        # Separate successful pings and failures
+        success_times = []
+        success_pings = []
+        failure_times = []
+        failure_y_values = []  # Y position for failure markers
+        
+        ping_idx = 0
+        for i, (rel_time, is_success) in enumerate(zip(relative_times, self.status_history)):
+            if is_success and ping_idx < len(self.ping_history):
+                success_times.append(rel_time)
+                success_pings.append(self.ping_history[ping_idx])
+                ping_idx += 1
+            elif not is_success:
+                failure_times.append(rel_time)
+                # Place failure markers at top of current Y range
+                y_range = self.graph_widget.getViewBox().viewRange()[1]
+                failure_y_values.append(y_range[1] * 0.9)
+        
+        # Update plots
+        self.plot_line.setData(success_times, success_pings)
+        self.failure_scatter.setData(failure_times, failure_y_values)
+        
+        # Auto-scale Y axis for successful pings only
+        if success_pings:
+            max_ping = max(success_pings)
+            min_ping = min(success_pings)
+            padding = max(50, (max_ping - min_ping) * 0.1)
+            self.graph_widget.setYRange(max(0, min_ping - padding), max_ping + padding)
+        
+        # Set X axis range to show full time window
+        self.graph_widget.setXRange(-self.max_time_minutes, 0)
     
     def closeEvent(self, event):
         self.ping_worker.stop()
@@ -211,10 +270,12 @@ def main():
                         help='Ping interval in seconds (default: 5)')
     parser.add_argument('--target', '-t', type=str, default='8.8.8.8',
                         help='Target IP address to ping (default: 8.8.8.8)')
+    parser.add_argument('--max-time', '-m', type=int, default=30,
+                        help='Maximum time window in minutes (default: 30)')
     args = parser.parse_args()
     
     app = QApplication(sys.argv)
-    monitor = PingMonitor(interval=args.interval, target=args.target)
+    monitor = PingMonitor(interval=args.interval, target=args.target, max_time_minutes=args.max_time)
     monitor.show()
     sys.exit(app.exec_())
 
